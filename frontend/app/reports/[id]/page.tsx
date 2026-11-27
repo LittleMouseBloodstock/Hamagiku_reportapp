@@ -87,6 +87,8 @@ export default function ReportEditor() {
     const autosaveTimerRef = useRef<number | null>(null);
     const remoteAutosaveTimerRef = useRef<number | null>(null);
     const lastRemoteSaveRef = useRef<number>(0);
+    const weightHistoryRequestRef = useRef(0);
+    const weightHistoryRefreshRef = useRef<Promise<void> | null>(null);
 
     const { user, session } = useAuth(); // Add useAuth
     const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -311,6 +313,7 @@ export default function ReportEditor() {
         label: string;
         value: number;
         monthKey?: string;
+        measuredAt?: string;
     };
 
     type CareRecord = {
@@ -419,50 +422,49 @@ export default function ReportEditor() {
         return null;
     };
 
-    const getMonthKeySortValue = (item: WeightHistoryPoint, index: number) => {
-        if (item.monthKey && /^\d{4}-\d{2}$/.test(item.monthKey)) {
-            return parseInt(item.monthKey.replace('-', ''), 10);
-        }
-        const month = parseInt(String(item.label || '').replace(/\D/g, ''), 10);
-        if (!Number.isNaN(month)) return 900000 + month * 100 + index;
-        return 999999 + index;
-    };
-
-    const shiftMonthInfo = (monthKey: string, deltaMonths: number) => {
-        const [year, month] = monthKey.split('-').map((part) => parseInt(part, 10));
-        if (Number.isNaN(year) || Number.isNaN(month)) return null;
-        const date = new Date(year, month - 1 + deltaMonths, 1);
-        return {
-            monthKey: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
-            label: `${date.getMonth() + 1}月`
-        };
-    };
-
-    const normalizeLegacyWeightHistory = (items: WeightHistoryPoint[], reportMonthKey?: string | null) => {
-        const anchor = getMonthInfo(reportMonthKey);
-        if (!anchor || !items.length) return items;
-        const hasLegacy = items.some((item) => !item.monthKey);
-        if (!hasLegacy) return items;
-        return items.map((item, index) => {
-            if (item.monthKey) return item;
-            const monthInfo = shiftMonthInfo(anchor.monthKey, index - (items.length - 1));
-            return {
-                ...item,
-                label: monthInfo?.label || item.label,
-                monthKey: monthInfo?.monthKey
-            };
-        });
-    };
-
     const buildWeightHistoryFromWeights = (weights: { measured_at: string; weight: number | null }[]) => {
-        return weights?.map((r) => {
+        return weights?.map((r): WeightHistoryPoint | null => {
             const monthInfo = getMonthInfo(r.measured_at);
+            const measuredAt = new Date(r.measured_at);
+            if (!monthInfo || Number.isNaN(measuredAt.getTime()) || !(r.weight && r.weight > 0)) return null;
             return {
-                label: monthInfo?.label || '',
-                monthKey: monthInfo?.monthKey,
-                value: r.weight || 0
+                label: `${String(measuredAt.getMonth() + 1).padStart(2, '0')}/${String(measuredAt.getDate()).padStart(2, '0')}`,
+                value: r.weight,
+                measuredAt: r.measured_at
             };
-        }).filter((item) => item.value > 0 && item.label) || [];
+        }).filter((item: WeightHistoryPoint | null): item is WeightHistoryPoint => item !== null)
+            .sort((a, b) => new Date(a.measuredAt || 0).getTime() - new Date(b.measuredAt || 0).getTime()) || [];
+    };
+
+    const getWeightHistoryCutoffDate = (reportDate?: string | null) => {
+        const now = new Date();
+        const formatDate = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        const raw = String(reportDate || '').trim();
+        const match = raw.match(/^(\d{4})[.-](\d{2})(?:[.-](\d{2}))?/);
+        const englishMatch = raw.match(/^(\d{2})\/(\d{4})$/);
+        const monthNameMatch = raw.match(/^(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})$/i);
+        const monthNames = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+        const year = match ? Number(match[1]) : englishMatch ? Number(englishMatch[2]) : monthNameMatch ? Number(monthNameMatch[2]) : 0;
+        const month = match ? Number(match[2]) : englishMatch ? Number(englishMatch[1]) : monthNameMatch ? monthNames.indexOf(monthNameMatch[1].toLowerCase()) + 1 : 0;
+        const day = match?.[3] ? Number(match[3]) : null;
+        if (!year || !month || month < 1 || month > 12) return formatDate(now);
+        if (day && day >= 1 && day <= new Date(year, month, 0).getDate()) {
+            return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
+        if (year === now.getFullYear() && month === now.getMonth() + 1) {
+            return formatDate(now);
+        }
+        return formatDate(new Date(year, month, 0));
+    };
+
+    const getWeightHistoryPath = (horseId: string, reportDate?: string | null) => {
+        const cutoff = getWeightHistoryCutoffDate(reportDate);
+        return `horse_weights?horse_id=eq.${horseId}&measured_at=lte.${cutoff}&weight=gt.0&select=measured_at,weight&order=measured_at.desc&limit=6`;
+    };
+
+    const fetchWeightHistoryForReport = async (targetHorseId: string, reportDate?: string | null) => {
+        const rows = await restGet(getWeightHistoryPath(targetHorseId, reportDate)) as { measured_at: string; weight: number | null }[];
+        return buildWeightHistoryFromWeights(rows || []);
     };
 
     const mergeWeightHistory = (
@@ -471,41 +473,10 @@ export default function ReportEditor() {
         reportMonthKey?: string | null,
         latestWeightValue?: number | null
     ) => {
-        const keyed = new Map<string, WeightHistoryPoint>();
-        const legacy: WeightHistoryPoint[] = [];
-
-        const pushItem = (item?: WeightHistoryPoint) => {
-            if (!item || !item.label || !(item.value > 0)) return;
-            if (item.monthKey && /^\d{4}-\d{2}$/.test(item.monthKey)) {
-                keyed.set(item.monthKey, item);
-                return;
-            }
-            legacy.push(item);
-        };
-
-        base.forEach(pushItem);
-        normalizeLegacyWeightHistory(override || [], reportMonthKey).forEach((item) => {
-            const monthInfo = item.monthKey ? { monthKey: item.monthKey, label: item.label } : getMonthInfo(item.label);
-            pushItem({
-                ...item,
-                label: monthInfo?.label || item.label,
-                monthKey: monthInfo?.monthKey
-            });
-        });
-
-        if (reportMonthKey && latestWeightValue && latestWeightValue > 0) {
-            const monthInfo = getMonthInfo(reportMonthKey);
-            if (monthInfo) {
-                keyed.set(monthInfo.monthKey, {
-                    label: monthInfo.label,
-                    monthKey: monthInfo.monthKey,
-                    value: latestWeightValue
-                });
-            }
-        }
-
-        const keyedResult = Array.from(keyed.values()).sort((a, b) => getMonthKeySortValue(a, 0) - getMonthKeySortValue(b, 0));
-        return [...keyedResult, ...legacy];
+        void override;
+        void reportMonthKey;
+        void latestWeightValue;
+        return base.filter((item) => item && item.label && item.value > 0).slice(-6);
     };
 
     useEffect(() => {
@@ -527,9 +498,6 @@ export default function ReportEditor() {
                             : 'monthly';
                     if (isMounted) setReportType(nextReportType);
                     const defaultDate = new Date().toISOString().slice(0, 7).replace('-', '.'); // yyyy.MM
-                    const sixMonthsAgo = new Date();
-                    sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-                    const sixMonthsAgoIso = sixMonthsAgo.toISOString();
 
                     if (paramHorseId) {
                         if (isMounted) setHorseId(paramHorseId);
@@ -537,8 +505,8 @@ export default function ReportEditor() {
                         const horseArr = await restGet(`horses?id=eq.${paramHorseId}&select=*,clients(name,name_en,report_output_mode),trainers(trainer_name,trainer_name_en,trainer_location,trainer_location_en,report_output_mode)`);
                         const horse = horseArr?.[0];
 
-                        // Fetch past weight history (last 6 months)
-                        const weights = await restGet(`horse_weights?horse_id=eq.${paramHorseId}&measured_at=gte.${encodeURIComponent(sixMonthsAgoIso)}&select=measured_at,weight&order=measured_at.asc`);
+                        // レポート基準日以前の実測値を直近6件取得する。
+                        const weights = await restGet(getWeightHistoryPath(paramHorseId, defaultDate));
 
                         const latestWeightEntry = await fetchLatestWeightEntry(paramHorseId);
                         const latestMonthlyReport = await fetchLatestMonthlyReport(paramHorseId);
@@ -650,7 +618,8 @@ export default function ReportEditor() {
                                 targetEn: '', targetJp: '',
                                 commentEn: '', commentJp: '',
                                 careRecords,
-                                weightHistory: weightHistory
+                                weightHistory: weightHistory,
+                                weightHistoryFromMeasurements: true
                             });
                         }
                         setLoading(false);
@@ -676,10 +645,7 @@ export default function ReportEditor() {
                 const horseArr = await restGet(`horses?id=eq.${report.horse_id}&select=*,clients(name,name_en,report_output_mode),trainers(trainer_name,trainer_name_en,trainer_location,trainer_location_en,report_output_mode)`);
                 const horse = horseArr?.[0];
                 const careRecords = await fetchCareRecords(report.horse_id);
-                const sixMonthsAgo = new Date();
-                sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-                const sixMonthsAgoIso = sixMonthsAgo.toISOString();
-                const weights = await restGet(`horse_weights?horse_id=eq.${report.horse_id}&measured_at=gte.${encodeURIComponent(sixMonthsAgoIso)}&select=measured_at,weight&order=measured_at.asc`);
+                const weights = await restGet(getWeightHistoryPath(report.horse_id, report.title || report.created_at));
                 const weightHistoryFromWeights = buildWeightHistoryFromWeights(weights || []);
 
                 if (isMounted) {
@@ -819,6 +785,7 @@ export default function ReportEditor() {
                                 ? mergeCareRecords(metrics.careRecordsSnapshot as CareRecord[], careRecords)
                                 : careRecords,
                             weightHistory: mergedHistory,
+                            weightHistoryFromMeasurements: true,
 
                             mainPhoto: report.main_photo_url || '',
                             originalPhoto: report.main_photo_url || '',
@@ -867,15 +834,12 @@ export default function ReportEditor() {
                                     : 'monthly';
                             setReportType(fallbackReportType);
                             const defaultDate = new Date().toISOString().slice(0, 7).replace('-', '.');
-                            const sixMonthsAgo = new Date();
-                            sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-                            const sixMonthsAgoIso = encodeURIComponent(sixMonthsAgo.toISOString());
 
                             if (paramHorseId) {
                                 if (isMounted) setHorseId(paramHorseId);
                                 const [horseRes, reportsRes, latestReportRes] = await Promise.all([
                                     fetch(`${supabaseUrl}/rest/v1/horses?id=eq.${paramHorseId}&select=*,clients(name,name_en,report_output_mode),trainers(trainer_name,trainer_name_en,trainer_location,trainer_location_en,report_output_mode)`, { headers }),
-                                    fetch(`${supabaseUrl}/rest/v1/horse_weights?horse_id=eq.${paramHorseId}&measured_at=gte.${sixMonthsAgoIso}&select=measured_at,weight&order=measured_at.asc`, { headers }),
+                                    fetch(`${supabaseUrl}/rest/v1/${getWeightHistoryPath(paramHorseId, defaultDate)}`, { headers }),
                                     fetch(`${supabaseUrl}/rest/v1/reports?horse_id=eq.${paramHorseId}&select=weight,metrics_json,created_at,title&order=created_at.desc&limit=5`, { headers })
                                 ]);
 
@@ -994,7 +958,8 @@ export default function ReportEditor() {
                                             statusEn: 'Training', statusJp: '調整中',
                                             weight: latestWeight !== null ? `${latestWeight} kg` : latestMonthlyReport?.weight !== null && latestMonthlyReport?.weight !== undefined ? `${latestMonthlyReport.weight} kg` : '', targetEn: '', targetJp: '',
                                             commentEn: '', commentJp: '',
-                                            weightHistory: weightHistory
+                                            weightHistory: weightHistory,
+                                            weightHistoryFromMeasurements: true
                                         });
                                         }
                                         setLoading(false);
@@ -1023,9 +988,7 @@ export default function ReportEditor() {
                             const horseRes = await fetch(`${supabaseUrl}/rest/v1/horses?id=eq.${report.horse_id}&select=*,clients(name,name_en,report_output_mode),trainers(trainer_name,trainer_name_en,trainer_location,trainer_location_en,report_output_mode)`, { headers });
                             const hData = await horseRes.json();
                             const horse = hData[0];
-                            const sixMonthsAgo = new Date();
-                            sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-                            const historyRes = await fetch(`${supabaseUrl}/rest/v1/horse_weights?horse_id=eq.${report.horse_id}&measured_at=gte.${encodeURIComponent(sixMonthsAgo.toISOString())}&select=measured_at,weight&order=measured_at.asc`, { headers });
+                            const historyRes = await fetch(`${supabaseUrl}/rest/v1/${getWeightHistoryPath(report.horse_id, report.title || report.created_at)}`, { headers });
                             const historyData = historyRes.ok ? await historyRes.json() : [];
 
                             if (isMounted) {
@@ -1137,6 +1100,7 @@ export default function ReportEditor() {
                                     targetJp: report.target || '',
                                     targetEn: metrics.targetEn || '',
                                     weightHistory: mergedHistory,
+                                    weightHistoryFromMeasurements: true,
                                     mainPhoto: report.main_photo_url || horse?.photo_url || '',
                                     originalPhoto: report.main_photo_url || horse?.photo_url || '',
                                     logo: null
@@ -1205,11 +1169,25 @@ export default function ReportEditor() {
                     mergedDraftData as EditorData | null | undefined,
                     chosenType === 'departure' || chosenType === 'monthly' || chosenType === 'status' ? chosenType : null
                 );
+                let restoredData: Partial<EditorData> = mergedDraftWithPedigree || {};
+                if (chosenType === 'monthly' && horseId) {
+                    let weightHistory: WeightHistoryPoint[] = [];
+                    try {
+                        weightHistory = await fetchWeightHistoryForReport(horseId, restoredData.reportDate);
+                    } catch {
+                        // 復元した編集内容は保持し、再取得失敗時も古い／未来のグラフは残さない。
+                    }
+                    restoredData = {
+                        ...restoredData,
+                        weightHistory,
+                        weightHistoryFromMeasurements: true
+                    };
+                }
                 if (chosenType === 'departure' || chosenType === 'monthly' || chosenType === 'status') {
                     setReportType(chosenType);
                 }
-                setInitialData(mergedDraftWithPedigree || {});
-                reportDataRef.current = mergedDraftWithPedigree || null;
+                setInitialData(restoredData);
+                reportDataRef.current = restoredData as EditorData;
                 setIsDirty(true);
             }
             setDraftPromptedKey(draftKey);
@@ -1224,16 +1202,13 @@ export default function ReportEditor() {
         setLoading(true);
         setIsDirty(false);
         const defaultDate = new Date().toISOString().slice(0, 7).replace('-', '.');
-        const sixMonthsAgo = new Date();
-        sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
-        const sixMonthsAgoIso = sixMonthsAgo.toISOString();
 
         // Fetch horse details
         const horseArr = await restGet(`horses?id=eq.${selectedHorseId}&select=*,clients(name,name_en,report_output_mode),trainers(trainer_name,trainer_name_en,trainer_location,trainer_location_en,report_output_mode)`);
         const horse = horseArr?.[0];
 
-        // Fetch past weight history (last 6 months)
-        const weights = await restGet(`horse_weights?horse_id=eq.${selectedHorseId}&measured_at=gte.${encodeURIComponent(sixMonthsAgoIso)}&select=measured_at,weight&order=measured_at.asc`);
+        // レポート基準日以前の実測値を直近6件取得する。
+        const weights = await restGet(getWeightHistoryPath(selectedHorseId, defaultDate));
 
         const latestWeightEntry = await fetchLatestWeightEntry(selectedHorseId);
         const latestMonthlyReport = await fetchLatestMonthlyReport(selectedHorseId);
@@ -1335,21 +1310,57 @@ export default function ReportEditor() {
                 weight: latestWeightValue !== null ? `${latestWeightValue} kg` : '', targetEn: '', targetJp: '',
                 commentEn: '', commentJp: '',
                 careRecords: careRecords,
-                weightHistory: weightHistory
+                weightHistory: weightHistory,
+                weightHistoryFromMeasurements: true
             });
         }
         setLoading(false);
     };
 
     const handleDataChange = useCallback((data: EditorData) => {
+        const previousData = reportDataRef.current;
         reportDataRef.current = data;
+        if (reportType === 'monthly' && horseId && previousData && data.reportDate && data.reportDate !== previousData.reportDate) {
+            const requestId = ++weightHistoryRequestRef.current;
+            const clearedData = {
+                ...data,
+                weightHistory: [],
+                weightHistoryFromMeasurements: true
+            };
+            reportDataRef.current = clearedData;
+            setInitialData(clearedData);
+            const refreshPromise = (async () => {
+                let weightHistory: WeightHistoryPoint[] = [];
+                try {
+                    weightHistory = await fetchWeightHistoryForReport(horseId, data.reportDate);
+                } catch {
+                    // 失敗時は空配列のままとし、旧基準日の履歴を表示しない。
+                }
+                if (requestId !== weightHistoryRequestRef.current) return;
+                const latestData = reportDataRef.current;
+                if (!latestData || latestData.reportDate !== data.reportDate) return;
+                const refreshedData = {
+                    ...latestData,
+                    weightHistory,
+                    weightHistoryFromMeasurements: true
+                };
+                reportDataRef.current = refreshedData;
+                setInitialData(refreshedData);
+            })();
+            weightHistoryRefreshRef.current = refreshPromise;
+            void refreshPromise.finally(() => {
+                if (weightHistoryRefreshRef.current === refreshPromise) {
+                    weightHistoryRefreshRef.current = null;
+                }
+            });
+        }
         if (suppressDirtyRef.current) {
             suppressDirtyRef.current = false;
             return;
         }
         setIsDirty(true);
         setAutosaveStatus('Saving draft...');
-    }, []);
+    }, [horseId, reportType, session?.access_token]);
 
     useEffect(() => {
         if (typeof window === 'undefined') return;
@@ -1826,6 +1837,7 @@ export default function ReportEditor() {
     };
 
     const printReportWhenReady = useCallback(async () => {
+        while (weightHistoryRefreshRef.current) await weightHistoryRefreshRef.current;
         await waitForPrintReady(document.querySelector('#report-preview'));
         window.print();
     }, []);

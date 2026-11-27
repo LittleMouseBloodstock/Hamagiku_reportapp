@@ -210,7 +210,15 @@ const fontClasses = [...commonCss.matchAll(/\.(__variable_[a-z0-9]+)\{--font-/g)
 // 画像も同梱データとして固定する。写真1枚＋ロゴ1枚でロゴ有無をPDF画像数から監査できる。
 const photoSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720"><rect width="960" height="720" fill="#d5d1c8"/><rect x="0" y="440" width="960" height="280" fill="#9b947f"/><path d="M120 470c80-210 225-215 315-20 85-200 245-200 385 20l-42 18H158z" fill="#5f4f3b"/><circle cx="370" cy="330" r="18" fill="#1a3c34"/><circle cx="600" cy="320" r="18" fill="#1a3c34"/><text x="480" y="650" text-anchor="middle" fill="#fff" font-family="sans-serif" font-size="34">STATIC MONTHLY FIXTURE</text></svg>`;
 const photoDataUri = `data:image/svg+xml;base64,${Buffer.from(photoSvg).toString('base64')}`;
-const weights = [445, 445, 455, 464, 473];
+const measuredCountArg = process.argv.find(value => value.startsWith('--measurement-count='))?.slice(20);
+if (measuredCountArg !== undefined) assert.ok(['0', '1', '6'].includes(measuredCountArg));
+const measuredDates = ['2026-10-31', '2026-11-07', '2026-11-14', '2026-11-21', '2026-11-25', '2026-11-27'];
+const measuredCount = measuredCountArg === undefined ? null : Number(measuredCountArg);
+const weights = measuredCount === null ? [445, 445, 455, 464, 473] : measuredCount === 0 ? [] : [445, 449, 455, 464, 469, 473].slice(-measuredCount);
+const measurementDates = measuredCount === null || measuredCount === 0 ? [] : measuredDates.slice(-measuredCount);
+const axisLabels = language => measuredCount === null
+    ? (language === 'ja' ? ['26/2', '26/4', '26/5', '26/7', '26/8'] : ['Feb 26', 'Apr 26', 'May 26', 'Jul 26', 'Aug 26'])
+    : measurementDates.map(date => { const [, month, day] = date.split('-').map(Number); return language === 'ja' ? `${month}/${day}` : `${day}/${month}`; });
 const monthKeys = ['2026-02', '2026-04', '2026-05', '2026-07', '2026-08'];
 const comments = {
     ja: '現在は週6日、1ハロン20〜22秒のペースで3,200mのキャンターを行っております。また週に1回、1ハロン18〜19秒のペースで600mのつめのを取り入れております。',
@@ -250,7 +258,7 @@ function fixtureData({ language, logo, profile = 'standard' }, index = 0) {
         ownerName: '株式会社サンプルレーシング', ownerNameEn: 'Sample Racing Partnership',
     };
     return {
-        reportDate: '2026-08',
+        reportDate: measuredCount === null ? '2026-08' : '2026-11',
         horseNameEn: profileData.horseNameEn, horseNameJp: profileData.horseNameJp,
         sire: profileData.sireEn, sireEn: profileData.sireEn, sireJp: profileData.sireJp,
         dam: profileData.damEn, damEn: profileData.damEn, damJp: profileData.damJp,
@@ -260,7 +268,11 @@ function fixtureData({ language, logo, profile = 'standard' }, index = 0) {
         outputMode: 'print', showLogo: logo, mainPhoto: photoDataUri, originalPhoto: '',
         trainingStatusEn: 'Training', trainingStatusJp: 'トレーニング', conditionEn: 'Good', conditionJp: '良好',
         weight: '473 kg', targetEn: 'Debut', targetJp: 'デビュー戦', commentEn: comments.en, commentJp: comments.ja,
-        careRecords: [], weightHistory: weights.map((value, i) => ({ label: monthKeys[i], monthKey: monthKeys[i], value })), logo: null,
+        careRecords: [],
+        weightHistory: weights.map((value, i) => measuredCount === null
+            ? ({ label: monthKeys[i], monthKey: monthKeys[i], value })
+            : ({ label: axisLabels(language)[i], measuredAt: measurementDates[i], value })),
+        weightHistoryFromMeasurements: measuredCount !== null, logo: null,
     };
 }
 
@@ -297,9 +309,7 @@ for (const language of ['ja', 'en']) {
             </script></body></html>`;
             const filename = path.join(directory, `${id}.html`);
             await writeFile(filename, html);
-            const xAxisLabels = language === 'ja'
-                ? ['26/2', '26/4', '26/5', '26/7', '26/8']
-                : ['Feb 26', 'Apr 26', 'May 26', 'Jul 26', 'Aug 26'];
+            const xAxisLabels = axisLabels(language);
                 const data = fixtureData({ language, logo, profile });
                 const hasLongText = profile !== 'standard';
                 const visibleText = language === 'ja'
@@ -325,4 +335,4 @@ for (const language of ['ja', 'en']) {
 }
 assert.ok(fixtures.length, '一致する検証条件がありません');
 await writeFile(path.join(directory, 'manifest.json'), JSON.stringify(fixtures, null, 2));
-console.log(JSON.stringify({ directory, fixtures: fixtures.map(({ id }) => id), weights, xAxisLabels: { ja: ['26/2', '26/4', '26/5', '26/7', '26/8'], en: ['Feb 26', 'Apr 26', 'May 26', 'Jul 26', 'Aug 26'] } }, null, 2));
+console.log(JSON.stringify({ directory, fixtures: fixtures.map(({ id }) => id), weights, xAxisLabels: { ja: axisLabels('ja'), en: axisLabels('en') } }, null, 2));

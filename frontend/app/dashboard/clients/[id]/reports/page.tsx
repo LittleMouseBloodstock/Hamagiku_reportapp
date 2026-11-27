@@ -46,7 +46,7 @@ type Report = {
         commentEn?: string | null;
         statusEn?: string | null;
         targetEn?: string | null;
-        weightHistory?: { label: string; value: number }[];
+        weightHistory?: { label: string; value: number; measuredAt?: string }[];
         showLogo?: boolean | null;
         sireEn?: string | null;
         sireJp?: string | null;
@@ -102,6 +102,45 @@ export default function ClientBatchReports() {
         if (Number.isNaN(year)) return null;
         return new Date().getFullYear() - year;
     };
+
+    const getWeightHistoryCutoffDate = (reportDate?: string | null) => {
+        const now = new Date();
+        const formatDate = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        const raw = String(reportDate || '').trim();
+        const match = raw.match(/^(\d{4})[.-](\d{2})(?:[.-](\d{2}))?/);
+        const englishMatch = raw.match(/^(\d{2})\/(\d{4})$/);
+        const monthNameMatch = raw.match(/^(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{4})$/i);
+        const monthNames = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+        const year = match ? Number(match[1]) : englishMatch ? Number(englishMatch[2]) : monthNameMatch ? Number(monthNameMatch[2]) : 0;
+        const month = match ? Number(match[2]) : englishMatch ? Number(englishMatch[1]) : monthNameMatch ? monthNames.indexOf(monthNameMatch[1].toLowerCase()) + 1 : 0;
+        const day = match?.[3] ? Number(match[3]) : null;
+        if (!year || !month || month < 1 || month > 12) return formatDate(now);
+        if (day && day >= 1 && day <= new Date(year, month, 0).getDate()) {
+            return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
+        if (year === now.getFullYear() && month === now.getMonth() + 1) {
+            return formatDate(now);
+        }
+        return formatDate(new Date(year, month, 0));
+    };
+
+    const getWeightHistoryPath = (horseId: string, reportDate?: string | null) => {
+        const cutoff = getWeightHistoryCutoffDate(reportDate);
+        return `horse_weights?horse_id=eq.${horseId}&measured_at=lte.${cutoff}&weight=gt.0&select=measured_at,weight&order=measured_at.desc&limit=6`;
+    };
+
+    const buildWeightHistoryFromMeasurements = (rows: { measured_at: string; weight: number | null }[]) => rows
+        .map((row) => {
+            const measuredAt = new Date(row.measured_at);
+            if (Number.isNaN(measuredAt.getTime()) || !(row.weight && row.weight > 0)) return null;
+            return {
+                label: `${String(measuredAt.getMonth() + 1).padStart(2, '0')}/${String(measuredAt.getDate()).padStart(2, '0')}`,
+                value: row.weight,
+                measuredAt: row.measured_at
+            };
+        })
+        .filter((row): row is { label: string; value: number; measuredAt: string } => row !== null)
+        .sort((a, b) => new Date(a.measuredAt).getTime() - new Date(b.measuredAt).getTime());
 
     const getRestHeaders = () => {
         if (!supabaseUrl || !supabaseAnonKey || !session?.access_token) {
@@ -332,11 +371,23 @@ export default function ClientBatchReports() {
                             horses.forEach((h) => horsesById.set(h.id, h));
                         }
 
+                        const measuredHistoryByReport = new Map<string, { label: string; value: number; measuredAt: string }[]>();
+                        await Promise.all(monthlyReportsData.map(async (reportRow) => {
+                            const horseId = reportRow.horse_id;
+                            try {
+                                const rows = await restGet(getWeightHistoryPath(horseId, reportRow.title || reportRow.created_at)) as { measured_at: string; weight: number | null }[];
+                                measuredHistoryByReport.set(reportRow.id, buildWeightHistoryFromMeasurements(rows || []));
+                            } catch {
+                                measuredHistoryByReport.set(reportRow.id, []);
+                            }
+                        }));
+
                         const formattedReports = monthlyReportsData.map((r: ReportRow) => {
                             const horse = horsesById.get(r.horse_id) || null;
                             if (!horse) return null;
 
                             const metrics = r.metrics_json || {};
+                            const measuredHistory = measuredHistoryByReport.get(r.id) || [];
                             const rData: ReportData = {
                                 reportDate: r.title || r.created_at.slice(0, 10).replace(/-/g, '.'),
                                 horseNameJp: horse.name,
@@ -367,7 +418,8 @@ export default function ClientBatchReports() {
                                 targetJp: r.target || '',
                                 targetEn: metrics.targetEn || '',
                                 careRecords: normalizeCareRecords(metrics.careRecordsSnapshot || metrics.careRecords || []),
-                                weightHistory: metrics.weightHistory || [],
+                                weightHistory: measuredHistory,
+                                weightHistoryFromMeasurements: true,
                                 mainPhoto: r.main_photo_url || horse.photo_url || '',
                                 showLogo: metrics.showLogo ?? true,
                                 logo: null

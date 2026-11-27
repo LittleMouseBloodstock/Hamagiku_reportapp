@@ -329,6 +329,7 @@ type WeightHistoryPoint = {
     label: string;
     value: number;
     monthKey?: string;
+    measuredAt?: string;
 };
 
 const ENGLISH_MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -347,6 +348,11 @@ const getMonthOptionLabel = (month: number, lang: 'ja' | 'en') => {
 };
 
 const formatWeightHistoryLabel = (item: WeightHistoryPoint, lang: 'ja' | 'en') => {
+    if (item.measuredAt) {
+        const date = item.measuredAt.slice(0, 10);
+        const [, month, day] = date.split('-');
+        if (month && day) return lang === 'ja' ? `${Number(month)}/${Number(day)}` : `${Number(day)}/${Number(month)}`;
+    }
     if (item.monthKey && /^\d{4}-\d{2}$/.test(item.monthKey)) {
         const [year, month] = item.monthKey.split('-').map((part) => parseInt(part, 10));
         if (!Number.isNaN(year) && !Number.isNaN(month)) {
@@ -365,14 +371,14 @@ const SimpleLineChart = ({ data, color, lang }: { data: WeightHistoryPoint[], co
     const viewBoxHeight = 132;
     const padding = 24;
 
-    if (!data || data.length < 2) return null;
+    if (!data || data.length === 0) return null;
 
     const maxVal = Math.max(...data.map(d => d.value));
     const minVal = Math.min(...data.map(d => d.value));
     const range = maxVal - minVal || 1;
 
     const points = data.map((d, i) => {
-        const x = padding + (i / (data.length - 1)) * (width - padding * 2);
+        const x = padding + (data.length === 1 ? 0.5 : i / (data.length - 1)) * (width - padding * 2);
         const y = height - padding - ((d.value - minVal) / range) * (height - padding * 2);
         return `${x},${y}`;
     }).join(' ');
@@ -395,7 +401,7 @@ const SimpleLineChart = ({ data, color, lang }: { data: WeightHistoryPoint[], co
 
             {/* Markers & Labels */}
             {data.map((d, i) => {
-                const x = padding + (i / (data.length - 1)) * (width - padding * 2);
+                const x = padding + (data.length === 1 ? 0.5 : i / (data.length - 1)) * (width - padding * 2);
                 const y = height - padding - ((d.value - minVal) / range) * (height - padding * 2);
                 return (
                     <g key={i}>
@@ -553,6 +559,7 @@ const parseWeightValue = (weight: string) => {
 
 const sortWeightHistory = (items: WeightHistoryPoint[]) => {
     return [...items].sort((a, b) => {
+        if (a.measuredAt && b.measuredAt) return a.measuredAt.localeCompare(b.measuredAt);
         if (a.monthKey && b.monthKey) {
             return a.monthKey.localeCompare(b.monthKey);
         }
@@ -628,6 +635,7 @@ export type ReportData = {
     commentJp: string;
     careRecords?: CareRecord[];
     weightHistory: WeightHistoryPoint[];
+    weightHistoryFromMeasurements?: boolean;
     logo: string | null;
     originalPhoto?: string | null; // Keep original for re-cropping
 };
@@ -814,7 +822,7 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
     }, [data.birthDate]);
 
     useEffect(() => {
-        if (readOnly) return;
+        if (readOnly || data.weightHistoryFromMeasurements) return;
         const monthInfo = parseReportMonthInfo(data.reportDate);
         const weightValue = parseWeightValue(data.weight);
         if (!monthInfo || !weightValue) return;
@@ -826,7 +834,7 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
             if (JSON.stringify(nextHistory) === JSON.stringify(prev.weightHistory)) return prev;
             return { ...prev, weightHistory: nextHistory };
         });
-    }, [data.reportDate, data.weight, readOnly]);
+    }, [data.reportDate, data.weight, data.weightHistoryFromMeasurements, readOnly]);
 
     const formatSexAge = (sex?: string, age?: number | null) => {
         const map: Record<string, { ja: string; en: string }> = {
@@ -934,6 +942,7 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
         const nextHistory = [...data.weightHistory];
         nextHistory[index] = {
             ...nextHistory[index],
+            measuredAt: undefined,
             monthKey,
             label: `${month}月`
         };
@@ -945,6 +954,7 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
         const nextHistory = [...data.weightHistory];
         nextHistory[index] = {
             ...nextHistory[index],
+            measuredAt: undefined,
             monthKey: monthInfo?.monthKey,
             label: monthInfo?.label || rawValue
         };
@@ -1447,8 +1457,8 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
                                     {data.weightHistory.map((item, index) => (
                                         <div key={index} className="flex flex-wrap gap-2 items-center">
                                             <select
-                                                value={item.monthKey ? parseInt(item.monthKey.split('-')[0], 10) : reportMonthParts.year}
-                                                onChange={e => updateWeightHistoryMonth(index, Number(e.target.value), item.monthKey ? parseInt(item.monthKey.split('-')[1], 10) : reportMonthParts.month)}
+                                                value={(item.monthKey || item.measuredAt) ? parseInt((item.monthKey || item.measuredAt || '').split('-')[0], 10) : reportMonthParts.year}
+                                                onChange={e => updateWeightHistoryMonth(index, Number(e.target.value), (item.monthKey || item.measuredAt) ? parseInt((item.monthKey || item.measuredAt || '').split('-')[1], 10) : reportMonthParts.month)}
                                                 className="w-20 border-gray-300 rounded px-2 py-1 text-xs text-gray-900 shadow-sm"
                                             >
                                                 {reportYearOptions.map((year) => (
@@ -1456,8 +1466,8 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
                                                 ))}
                                             </select>
                                             <select
-                                                value={item.monthKey ? parseInt(item.monthKey.split('-')[1], 10) : reportMonthParts.month}
-                                                onChange={e => updateWeightHistoryMonth(index, item.monthKey ? parseInt(item.monthKey.split('-')[0], 10) : reportMonthParts.year, Number(e.target.value))}
+                                                value={(item.monthKey || item.measuredAt) ? parseInt((item.monthKey || item.measuredAt || '').split('-')[1], 10) : reportMonthParts.month}
+                                                onChange={e => updateWeightHistoryMonth(index, (item.monthKey || item.measuredAt) ? parseInt((item.monthKey || item.measuredAt || '').split('-')[0], 10) : reportMonthParts.year, Number(e.target.value))}
                                                 className="w-16 border-gray-300 rounded px-2 py-1 text-xs text-gray-900 shadow-sm"
                                             >
                                                 {reportMonthOptions.map((month) => (
@@ -1466,7 +1476,7 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
                                             </select>
                                             <input
                                                 type="text"
-                                                value={formatMonthInputValue(item.monthKey, language, item.label)}
+                                                value={formatMonthInputValue(item.monthKey || item.measuredAt?.slice(0, 7), language, item.label)}
                                                 onChange={e => updateWeightHistoryManualMonth(index, e.target.value)}
                                                 className="w-24 border-gray-300 rounded px-2 py-1 text-xs text-center text-gray-900 shadow-sm"
                                                 placeholder={language === 'ja' ? 'YYYY.MM' : 'MM/YYYY'}
@@ -1942,4 +1952,3 @@ export default function ReportTemplate({ initialData, onDataChange, readOnly = f
         </div >
     );
 }
-
